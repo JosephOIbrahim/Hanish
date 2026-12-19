@@ -2,13 +2,18 @@
 
 Two independent defences, because they catch different failures:
 
-  1. DEPENDENCY DIRECTION -- core imports no adapter. This is the invariant.
+  1. DEPENDENCY DIRECTION -- core imports no host code. This is the invariant.
   2. VOCABULARY GREP      -- a cheap smoke test. Catches domain nouns leaking
-                             into identifiers and docstrings, which import
-                             rules never see.
+                             into identifiers and values, which import rules
+                             never see.
 
-The core is a lattice -- time ← past ← future ← present -- and no layer may
-import from a higher one; the checks below walk all of it except adapters.
+The core is a lattice -- time ← past ← future ← present, with the package root
+on top -- and no layer may import from a higher one. Every Python file under
+hanish/ is either placed in that lattice or registered as host-side; a file in
+neither place fails, so a new module joins these checks on purpose.
+
+Every check is a function of a package root. The bite tests run those same
+functions over small fake packages, so a bite test cannot drift from the gate.
 
 The grep is not architecture. Do not mistake it for architecture.
 """
@@ -16,11 +21,24 @@ The grep is not architecture. Do not mistake it for architecture.
 from __future__ import annotations
 
 import ast
+import io
 import re
+import tokenize
+import unicodedata
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1] / "hanish"
-LAYERS = ("time.py", "past", "future", "present")
+
+# Where each top-level entry of the package sits in the core lattice. A lower
+# rank may not import a higher one. The package root sits on top.
+CORE_RANKS = {"time.py": 0, "past": 1, "future": 2, "present": 3, "__init__.py": 4}
+
+# Host-side code. It may speak a host's vocabulary, and the core may never
+# import it. receipts.py names git objects and is imported only by adapters
+# and tests.
+HOST_SIDE = {"adapters", "receipts.py"}
 
 # Nouns from every host we have or plan. If one of these appears in core,
 # the substrate has quietly become a tool for one application.
@@ -30,114 +48,394 @@ DOMAIN_NOUNS = [
     "test_suite", "pipeline", "workflow", "runner",
 ]
 
+STDLIB_OK = {
+    "json", "os", "uuid", "hashlib", "dataclasses", "datetime", "enum",
+    "typing", "pathlib", "__future__", "collections", "itertools",
+    "msvcrt", "fcntl", "time", "contextlib", "math",
+}
 
-def _core_files():
-    files = [ROOT / "time.py"]
-    for layer in LAYERS[1:]:
-        files.extend(
-            p for p in (ROOT / layer).glob("*.py") if p.name != "__init__.py"
-        )
-    return files
+# A tripwire, not a sandbox: it catches the plain ways to import without an
+# import statement. Determined code can still find others.
+DYNAMIC_NAMES = {"__import__", "exec", "eval", "compile", "__builtins__"}
+DYNAMIC_STRINGS = {"__import__", "__builtins__"}
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def _top(path: Path, root: Path) -> str:
+    return path.relative_to(root).parts[0]
+
+
+def _rank(path: Path, root: Path) -> int | None:
+    return CORE_RANKS.get(_top(path, root))
+
+
+def _core_files(root: Path = ROOT) -> list[Path]:
+    """Every Python file under the package that is not host-side, at any
+    depth. A file that is not placed in the lattice still counts as core here,
+    so it is checked while _unplaced reports it."""
+    return sorted(
+        p for p in root.rglob("*.py")
+        if _top(p, root) not in HOST_SIDE
+    )
+
+
+def _label(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix()
+
+
+UNREADABLE = {".pyw", ".pyd", ".so", ".pyc"}
+
+
+def _unplaced(root: Path = ROOT) -> list[str]:
+    missing = [f"{name} is missing" for name in CORE_RANKS if not (root / name).exists()]
+    hidden = [
+        f"{_label(p, root)} is importable but unread by G5"
+        for p in root.rglob("*")
+        if p.is_symlink() or (p.suffix in UNREADABLE and not (
+            p.suffix == ".pyc" and p.parent.name == "__pycache__" and p.name.count(".") > 1))
+    ]
+    return missing + hidden + [
+        f"{_label(p, root)} is neither in the lattice nor host-side"
+        for p in _core_files(root)
+        if _rank(p, root) is None
+    ]
+
+
+def _relative_targets(path: Path, root: Path, node: ast.ImportFrom):
+    """The package-relative module paths a relative import names, or None
+    for an import that climbs above the package root."""
+    base = path.relative_to(root).parent.parts
+    climb = node.level - 1
+    if climb > len(base):
+        return [None]
+    base = base[: len(base) - climb]
+    if node.module:
+        return [base + tuple(node.module.split("."))]
+    return [base + (alias.name,) for alias in node.names]
+
+
+def _is_core_module(target: tuple[str, ...] | None, root: Path) -> bool:
+    if target is None:
+        return False
+    if target and target[0] in HOST_SIDE | {t.removesuffix(".py") for t in HOST_SIDE}:
+        return False
+    where = root.joinpath(*target)
+    return where.with_suffix(".py").is_file() or (where / "__init__.py").is_file()
+
+
+def _imports(root: Path):
+    """(path, absolute names, relative targets) for every core file."""
+    for path in _core_files(root):
+        absolute, relative = [], []
+        for node in ast.walk(ast.parse(_read(path))):
+            if isinstance(node, ast.Import):
+                absolute.extend(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0:
+                    absolute.append(node.module or "")
+                else:
+                    relative.extend(_relative_targets(path, root, node))
+        yield path, absolute, relative
+
+
+def _adapter_imports(root: Path = ROOT) -> list[str]:
+    host_tops = {t.removesuffix(".py") for t in HOST_SIDE}
+    offenders = []
+    for path, absolute, relative in _imports(root):
+        for name in absolute:
+            if "adapter" in name:
+                offenders.append(f"{_label(path, root)} imports {name}")
+        for target in relative:
+            if target and (target[0] in host_tops or any("adapter" in t for t in target)):
+                offenders.append(f"{_label(path, root)} imports host-side {'.'.join(target)}")
+    return offenders
+
+
+def _dependency_offenders(root: Path = ROOT) -> list[str]:
+    offenders = []
+    for path, absolute, relative in _imports(root):
+        for name in absolute:
+            if name.split(".")[0] not in STDLIB_OK:
+                offenders.append(f"{_label(path, root)}: {name}")
+        for target in relative:
+            if not _is_core_module(target, root):
+                where = "above the package" if target is None else ".".join(target)
+                offenders.append(f"{_label(path, root)}: relative import of {where}")
+    return offenders
+
+
+def _upward_edges(root: Path = ROOT) -> list[str]:
+    offenders = []
+    for path, _, relative in _imports(root):
+        mine = _rank(path, root)
+        if mine is None:
+            continue
+        for target in relative:
+            theirs = CORE_RANKS.get(target[0]) if target else None
+            if theirs is None and target and len(target) == 1:
+                theirs = CORE_RANKS.get(target[0] + ".py")
+            if theirs is not None and theirs > mine:
+                offenders.append(f"{_label(path, root)} walks {'.'.join(target)} (upward edge)")
+    return offenders
+
+
+def _docstrings(tree: ast.AST) -> list[ast.Constant]:
+    return [
+        node.body[0].value for node in ast.walk(tree)
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        and ast.get_docstring(node, clean=False) is not None
+    ]
+
+
+def _docstring_spans(src: str) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """(start, end) of each docstring as tokenize counts them: lines split on
+    newline only, columns in characters, not ast's UTF-8 bytes."""
+    lines = src.split("\n")
+
+    def at(line: int, col: int) -> tuple[int, int]:
+        return line, len(lines[line - 1].encode()[:col].decode())
+
+    return [
+        (at(d.lineno, d.col_offset), at(d.end_lineno, d.end_col_offset))
+        for d in _docstrings(ast.parse(src))
+    ]
+
+
+def _dynamic_imports(root: Path = ROOT) -> list[str]:
+    offenders = []
+    for path in _core_files(root):
+        tree = ast.parse(_read(path))
+        prose = {id(d) for d in _docstrings(tree)}
+        for node in ast.walk(tree):
+            if id(node) in prose:
+                continue
+            if isinstance(node, ast.Name) and node.id in DYNAMIC_NAMES:
+                offenders.append(f"{_label(path, root)}:{node.lineno} {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in DYNAMIC_STRINGS:
+                offenders.append(f"{_label(path, root)}:{node.lineno} .{node.attr}")
+            elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                  and any(s in node.value for s in DYNAMIC_STRINGS)):
+                offenders.append(f"{_label(path, root)}:{node.lineno} {node.value!r}")
+    return offenders
+
+
+def _executable_source(path: Path) -> str:
+    """Executable tokens, lowered: comments and docstrings dropped, NFKC
+    applied, then the text twice -- as written and with camelCase split.
+
+    Prose that MENTIONS a domain noun is harmless -- this very test file is
+    full of them. An identifier or a runtime string literal containing one is
+    a leak. Only the second kind is grepped. Comments and docstrings are found
+    by token, so a '#' inside a string literal hides nothing and code that
+    shares a docstring's line is still read. Both spellings are kept because a
+    split can break a noun apart: `workFlow` becomes `work_flow`.
+    """
+    src = _read(path)
+    docstrings = _docstring_spans(src)
+    plain = unicodedata.normalize("NFKC", " ".join(
+        tok.string for tok in tokenize.generate_tokens(io.StringIO(src).readline)
+        if tok.type != tokenize.COMMENT
+        and not (tok.type == tokenize.STRING
+                 and any(a <= tok.start and tok.end <= b for a, b in docstrings))
+    ))
+    split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", plain)
+    return (plain + "\n" + split).lower()
+
+
+def _noun_pattern(noun: str) -> str:
+    """The noun with no letter touching it, plural allowed: `cook_duration`,
+    `node_id`, `nodes` and `cookDuration` match; `rebuild` and `digits` do not."""
+    return rf"(?<![a-z]){re.escape(noun)}(?:e?s)?(?![a-z])"
+
+
+def _vocabulary_offenders(root: Path = ROOT) -> list[str]:
+    offenders = []
+    for path in _core_files(root):
+        text = _executable_source(path)
+        for noun in DOMAIN_NOUNS:
+            if re.search(_noun_pattern(noun), text):
+                offenders.append(f"{_label(path, root)}: {noun!r}")
+    return offenders
+
+
+def test_every_module_is_placed():
+    """A new module joins the lattice, or is registered host-side, on purpose."""
+    offenders = _unplaced()
+    assert not offenders, "; ".join(offenders)
 
 
 def test_core_imports_no_adapter():
-    """The invariant. Dependency flows one way: adapters import core."""
-    for path in _core_files():
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
-            names = []
-            if isinstance(node, ast.Import):
-                names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                names = [node.module or ""]
-            for name in names:
-                assert "adapter" not in name, f"{path.name} imports {name}"
+    """The invariant. Dependency flows one way: host-side code imports core,
+    never the reverse."""
+    offenders = _adapter_imports()
+    assert not offenders, "; ".join(offenders)
 
 
 def test_core_has_no_third_party_dependencies():
     """The core depends on the standard library, its own layers, and nothing
-    else. A substrate with a dependency tree is a substrate that rots."""
-    stdlib_ok = {
-        "json", "os", "uuid", "hashlib", "dataclasses", "datetime", "enum",
-        "typing", "pathlib", "__future__", "collections", "itertools",
-        "msvcrt", "fcntl", "time", "contextlib", "math",
-    }
-    for path in _core_files():
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for a in node.names:
-                    assert a.name.split(".")[0] in stdlib_ok, f"{path.name}: {a.name}"
-            elif isinstance(node, ast.ImportFrom):
-                if node.level == 0 and node.module:
-                    root = node.module.split(".")[0]
-                    assert root in stdlib_ok, f"{path.name}: {node.module}"
+    else. A substrate with a dependency tree is a substrate that rots. Every
+    relative import must name a core Python module."""
+    offenders = _dependency_offenders()
+    assert not offenders, "; ".join(offenders)
+
+
+def test_core_has_no_dynamic_imports():
+    """A tripwire for imports that dodge the import statement."""
+    offenders = _dynamic_imports()
+    assert not offenders, "; ".join(offenders)
 
 
 def test_lattice_flows_forward():
     """The lattice is time ← past ← future ← present, and it is load-bearing:
     no layer imports from a higher one. An upward edge is a law drift."""
-    rank = {"past": 1, "future": 2, "present": 3}
-    for path in _core_files():
-        my_rank = rank.get(path.parent.name, 0)
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom):
-                continue
-            if node.level == 0 or node.module is None:
-                continue
-            top = node.module.split(".")[0]
-            if top in rank and rank[top] > my_rank:
-                raise AssertionError(
-                    f"{path.name} walks ..{node.module} (upward edge)"
-                )
-
-
-def _executable_source(path: Path) -> str:
-    """Source with comments and docstrings removed.
-
-    Prose that MENTIONS a domain noun is harmless -- this very test file is
-    full of them. An identifier or a runtime string literal containing one is
-    a leak. Only the second kind is grepped.
-    """
-    src = path.read_text()
-    tree = ast.parse(src)
-
-    docstring_lines: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            doc = ast.get_docstring(node, clean=False)
-            if doc is not None:
-                target = node.body[0]
-                for ln in range(target.lineno, (target.end_lineno or target.lineno) + 1):
-                    docstring_lines.add(ln)
-
-    kept = []
-    for i, line in enumerate(src.splitlines(), start=1):
-        if i in docstring_lines:
-            continue
-        kept.append(line.split("#", 1)[0])
-    return "\n".join(kept).lower()
+    offenders = _upward_edges()
+    assert not offenders, "; ".join(offenders)
 
 
 def test_core_contains_no_domain_vocabulary():
     """Smoke test over executable source only. Cheap, and it catches what
     import rules cannot: a domain noun baked into an identifier or a value."""
-    offenders = []
-    for path in _core_files():
-        text = _executable_source(path)
-        for noun in DOMAIN_NOUNS:
-            if re.search(rf"\b{re.escape(noun)}\b", text):
-                offenders.append(f"{path.name}: {noun!r}")
+    offenders = _vocabulary_offenders()
     assert not offenders, "domain vocabulary in core: " + "; ".join(offenders)
 
 
-def test_the_vocabulary_grep_actually_catches_a_leak(tmp_path):
-    """A test that never fails is not a test. Prove the grep bites."""
-    leaky = tmp_path / "leaky.py"
-    leaky.write_text('"""A docstring mentioning commit is fine."""\n'
-                     'def cook_duration():\n'
-                     '    return 1\n')
-    text = _executable_source(leaky)
-    assert "commit" not in text          # docstring stripped
-    assert "cook" in text                # identifier caught
+_BASE_PACKAGE = {
+    "__init__.py": "",
+    "time.py": "",
+    "past/__init__.py": "",
+    "past/events.py": "",
+    "future/__init__.py": "",
+    "future/claims.py": "",
+    "present/__init__.py": "",
+    "present/substrate.py": "",
+}
+
+
+def _fake_package(tmp_path: Path, files: dict[str, str]) -> Path:
+    """A small package shaped like hanish/, with `files` laid over it."""
+    root = tmp_path / "pkg"
+    for rel, text in {**_BASE_PACKAGE, **files}.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+# Every known way to get past G5. Each one must be caught by the same
+# function the real gate runs.
+ESCAPES = [
+    ("snake-case-noun", {"past/events.py": "cook_duration = 1\n"},
+     _vocabulary_offenders),
+    ("noun-before-id", {"past/events.py": "node_id = 1\n"},
+     _vocabulary_offenders),
+    ("plural-noun", {"future/claims.py": "nodes = []\n"},
+     _vocabulary_offenders),
+    ("camel-case-noun", {"present/substrate.py": "cookDuration = 1\n"},
+     _vocabulary_offenders),
+    ("hash-inside-a-string", {"past/events.py": 'mark = "#"; node = 1\n'},
+     _vocabulary_offenders),
+    ("nested-directory",
+     {"past/sub/__init__.py": "", "past/sub/leak.py": "node = 1\n"},
+     _vocabulary_offenders),
+    ("package-init-file", {"past/__init__.py": "node = 1\n"},
+     _vocabulary_offenders),
+    ("new-top-level-module", {"query.py": "node = 1\n"},
+     _vocabulary_offenders),
+    ("unplaced-top-level-module", {"query.py": "x = 1\n"},
+     _unplaced),
+    ("non-utf8-locale", {"past/events.py": '"""time \u2190 past"""\nnode = 1\n'},
+     _vocabulary_offenders),
+    ("relative-native-import", {"past/events.py": "from .._native import fast\n"},
+     _dependency_offenders),
+    ("module-less-adapter-import",
+     {"past/events.py": "from .. import adapters\n", "adapters/__init__.py": ""},
+     _adapter_imports),
+    ("core-imports-host-side-module",
+     {"present/substrate.py": "from ..receipts import y\n", "receipts.py": "y = 1\n"},
+     _adapter_imports),
+    ("module-less-upward-import", {"past/events.py": "from .. import present\n"},
+     _upward_edges),
+    ("dunder-import", {"past/events.py": '__import__("ctypes")\n'},
+     _dynamic_imports),
+    ("exec-of-an-import", {"past/events.py": 'exec("import ctypes")\n'},
+     _dynamic_imports),
+    ("camel-split-noun", {"past/events.py": "workFlow = HouDini = 1\n"}, _vocabulary_offenders),
+    ("acronym-camel", {"past/events.py": "USDStage = 1\n"}, _vocabulary_offenders),
+    ("docstring-shares-line", {"past/events.py": 'def cook_duration(): "d"\n'},
+     _vocabulary_offenders),
+    ("line-desync", {"past/events.py": "# a\x0cb\ncook_duration = 1\n# c\n"},
+     _vocabulary_offenders),
+    ("nfkc-identifier", {"past/events.py": "\uff43\uff4f\uff4f\uff4b_duration = 1\n"},
+     _vocabulary_offenders),
+    ("pycache-source", {"past/__pycache__/leak.py": "import ctypes\n",
+                        "past/events.py": "from .__pycache__.leak import x\n"},
+     _dependency_offenders),
+    ("native-shadow", {"past/events.so": "", "past/events.pyd": ""}, _unplaced),
+    ("pyw-module", {"past/leak.pyw": "node = 1\n"}, _unplaced),
+    ("attribute-import",
+     {"past/events.py": "import os\nos.sys.modules['builtins'].__import__('x')\n"},
+     _dynamic_imports),
+    ("relative-adapter-named-module",
+     {"past/events.py": "from .adapter_shim import x\n", "past/adapter_shim.py": "x = 1\n"},
+     _adapter_imports),
+    ("annotation-eval", {"past/events.py": "def f(x: \"__import__('x')\"): pass\n"},
+     _dynamic_imports),
+]
+
+# What the gate must NOT flag, so tightening never turns into noise.
+NEAR_MISSES = [
+    ("prose-mentions",
+     {"past/events.py": '"""A docstring mentioning commit is fine."""\n'
+                        "x = 1  # a comment about a node\n"},
+     _vocabulary_offenders),
+    ("words-that-contain-a-noun",
+     {"past/events.py": "rebuild = digits = simple = framework = convex = 1\n"},
+     _vocabulary_offenders),
+    ("host-side-code-speaks-its-host",
+     {"adapters/__init__.py": "", "adapters/ci.py": "commit_sha = 1\n",
+      "receipts.py": "commit_sha = 1\n"},
+     _vocabulary_offenders),
+    ("relative-imports-of-core-modules",
+     {"future/claims.py": "from ..time import now\nfrom ..past import events\n"},
+     _dependency_offenders),
+    ("downward-imports",
+     {"future/claims.py": "from ..past import events\n",
+      "__init__.py": "from .present import substrate\n"},
+     _upward_edges),
+    ("odd-docstrings",
+     {"past/events.py": '("""mentions commit""")\n',
+      "future/claims.py": '"""a""" """mentions node and __import__"""\nx = "\uff02"\n'},
+     _vocabulary_offenders),
+    ("docstring-mentions-import", {"past/events.py": '"""Never call __import__."""\n'},
+     _dynamic_imports),
+    ("getattr-is-allowed", {"past/events.py": "x = getattr(object, 'y', None)\n"},
+     _dynamic_imports),
+]
+
+
+@pytest.mark.parametrize(
+    "files, check", [(f, c) for _, f, c in ESCAPES], ids=[i for i, _, _ in ESCAPES]
+)
+def test_each_known_escape_is_caught(tmp_path, files, check):
+    """A test that never fails is not a test. Every escape must be caught by
+    the function the real gate runs, never by a look-alike."""
+    assert check(_fake_package(tmp_path, files))
+
+
+@pytest.mark.parametrize(
+    "files, check", [(f, c) for _, f, c in NEAR_MISSES], ids=[i for i, _, _ in NEAR_MISSES]
+)
+def test_near_misses_are_not_caught(tmp_path, files, check):
+    assert check(_fake_package(tmp_path, files)) == []
+
+
+def test_a_missing_package_is_not_green(tmp_path):
+    assert _unplaced(tmp_path / "nowhere")
+
+
+def test_a_stale_bytecode_cache_is_not_flagged(tmp_path):
+    root = _fake_package(tmp_path, {"past/__pycache__/events.cpython-312.pyc": ""})
+    assert _unplaced(root) == []
