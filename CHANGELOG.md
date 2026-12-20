@@ -3,6 +3,64 @@
 All notable changes to Hanish. Append-only, like the ledgers: a correction is
 a new entry, never an edit to an old one.
 
+## 0.2.1 — the gates bite
+
+The runtime is unchanged. No record, ledger, scoring rule or public API moves,
+and the only edit under `hanish/` is one docstring. What changes is how much
+three gates actually check. The suite grows from 207 tests to 259, and each new
+check was first shown to fail on the case it exists to catch.
+
+**Domain blindness (G5).** The gate passed on 0.2.0 while reading much less
+than it claimed. It now walks every `.py` under `hanish/`, including nested
+folders, `__init__.py` files and new top-level modules, and it fails on any
+file that is neither placed in the core lattice nor registered as host-side.
+Native modules, loose bytecode and symlinked modules in the core, which the
+gate cannot read, fail too, and so does a missing package. Each file is read
+the way the interpreter reads it, coding cookie included, and file suffixes are
+matched without regard to case.
+
+A domain noun now fails the gate inside a snake_case or camelCase name, in the
+plural, after a `#` inside a string, and in a file or directory name. Every
+spelling of a name is checked: as written, after NFKC normalization, and split
+at camelCase and acronym boundaries. Relative imports, including the forms that
+name no module, are now checked against zero-dep, the adapter rule and the
+lattice.
+
+A tripwire catches the plain ways to import without an import statement:
+`__import__`, `exec`, `eval`, `compile`, `__builtins__`, and a payload kept in a
+docstring and read back through `__doc__`. The bite tests run the gate's own
+functions over small fake packages, so a bite test cannot drift from the gate.
+`hanish/receipts.py` is registered host-side, because it names git objects and
+only adapters and tests import it, and its docstring now says so.
+
+**Once-only (G3) without an install.** The concurrency gate starts its probe as
+a child process, and pytest's `pythonpath` setting reaches only the parent. The
+child could import `hanish` only through an install, which CI always has, so
+the gap never showed there. The test now puts the checkout first on the child's
+`PYTHONPATH`, as the replay gate (G7) already did, and the whole suite runs from
+a plain checkout with only pytest installed.
+
+**Probe provenance (G3, G7).** A `hanish/` folder inside `tests/`, or a `.pth`
+file that prepends to `sys.path`, could put another copy of the package ahead of
+the checkout while both gates stayed green. Each probe now reports which
+`hanish` it imported, and each gate fails unless it is the checkout's own. Each
+gate has a bite test that plants a working copy beside its probe and expects the
+gate's own check to reject it.
+
+**Known limits.** These checks are tripwires, not sandboxes. G5 does not see a
+name assembled at run time, such as `"__imp" + "ort__"`, or an inflection such
+as `cooked`. Core code that copies `.__doc__`, as a hand-written decorator does,
+now fails G5, and no core file does that today. A source file with an unknown
+coding cookie makes G5 raise, just as the interpreter refuses to import it. A
+symlink under `adapters/` is no longer flagged, while a core import of host-side
+code is still caught by name. The provenance check works at package level, so a
+copy that forges `__file__`, or a single planted submodule, is not covered, and
+G3's bite test would not notice if that gate stopped calling its own check.
+
+Gates G1 through G9, the demo and the research-integrity check pass on the
+release tree. The full suite passes on Python 3.11, 3.12, 3.13 and 3.14 without
+an install, and on Linux.
+
 ## 0.2.0 — the instrument becomes a host
 
 Hanish closes the trust gaps found by the v7 adjudication without beginning

@@ -2,14 +2,18 @@
 
 Run by the parent test as a subprocess (never imported as a module). Every
 probe constructs the identical envelope and captures it against the same
-root, then prints whether the substrate accepted it.
+root, then prints one JSON line: whether the substrate accepted it, and the
+file hanish was imported from, so the parent can check it tested this
+checkout.
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from dataclasses import replace
 
+import hanish
 from hanish import Substrate
 from hanish.adapters.ci import CIAdapter
 
@@ -22,7 +26,8 @@ def main(root: str) -> None:
     )
     sub = Substrate(root, observables=ci.observable_specs())
     ok = sub.capture(event)
-    print("accepted" if ok else "rejected", flush=True)
+    report = {"accepted": bool(ok), "hanish_file": getattr(hanish, "__file__", None)}
+    print(json.dumps(report), flush=True)
 
 
 if __name__ == "__main__":

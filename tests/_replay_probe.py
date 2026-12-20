@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+import hanish
 from hanish import Substrate
 from hanish.adapters.ci import CIAdapter
 from hanish.future.claims import Forecast
@@ -66,6 +67,9 @@ def main(root: str) -> None:
         # this value to differ, proving the semantic equality was not a
         # same-process or accidentally unsalted comparison.
         "salted_hash": hash("hanish-replay-determinism"),
+        # The file hanish was imported from, so the parent can check it
+        # replayed this checkout. Outside canonical: the digests never see it.
+        "hanish_file": getattr(hanish, "__file__", None),
     }
     print(json.dumps(payload, sort_keys=True))
 
