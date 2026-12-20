@@ -61,7 +61,7 @@ flowchart LR
         F --> Pr["present<br/>the substrate"]
     end
     subgraph HOST["host side — may speak a host's language"]
-        R["receipts.py<br/>hashed manifests"] --> AD["adapters<br/>ci · ci_cli · ci_receipt · omega"]
+        R["receipts.py<br/>hashed<br/>manifests"] --> AD["adapters<br/>ci · ci_cli ·<br/>ci_receipt ·<br/>omega"]
     end
     CORE --> AD
 ```
@@ -106,13 +106,13 @@ Confusing these two is how prediction systems rot.
 ```mermaid
 flowchart TD
     subgraph OUTWARD["OUTWARD — the substrate never raises into its host"]
-        A["malformed evidence arrives"] --> B["it is counted, never thrown"]
-        B --> C["losing an observation is OK, breaking a build is not"]
+        A["malformed<br/>evidence<br/>arrives"] --> B["it is counted,<br/>never thrown"]
+        B --> C["losing an<br/>observation is<br/>OK, breaking<br/>a build is not"]
     end
     subgraph INWARD["INWARD — fail closed"]
-        D["the horizon passes with no matching observation"] --> E{"sealed complete, on a channel that promises a value?"}
-        E -->|no| U["UNRESOLVABLE, never MISS"]
-        E -->|yes| M["MISS, because absence is now evidence"]
+        D["the horizon<br/>passes with no<br/>matching<br/>observation"] --> E{"sealed<br/>complete, on<br/>a channel<br/>that promises<br/>a value?"}
+        E -->|no| U["UNRESOLVABLE,<br/>never MISS"]
+        E -->|yes| M["MISS, because<br/>absence is<br/>now evidence"]
     end
 ```
 
@@ -136,11 +136,11 @@ Damage is tolerated, counted and surfaced, and it never bricks a reopen.
 
 ```mermaid
 flowchart LR
-    L["the ledger"] --> Q{"how did a line die?"}
-    Q -->|write cut mid-append| T["torn tail → truncated away<br/>tail_loss counted"]
-    Q -->|bad line in the middle| C["corruption → skipped<br/>corrupted counted"]
-    Q -->|record from a newer schema| V["fails loud<br/>never misread"]
-    T --> S["the ledger stays open"]
+    L["the ledger"] --> Q{"how did a<br/>line die?"}
+    Q -->|write cut mid-append| T["torn tail →<br/>truncated away<br/>tail_loss<br/>counted"]
+    Q -->|bad line in the middle| C["corruption →<br/>skipped<br/>corrupted<br/>counted"]
+    Q -->|record from a<br/>newer schema| V["fails loud<br/>never misread"]
+    T --> S["the ledger<br/>stays open"]
     C --> S
 ```
 
