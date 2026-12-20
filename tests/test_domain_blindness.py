@@ -55,13 +55,16 @@ STDLIB_OK = {
 }
 
 # A tripwire, not a sandbox: it catches the plain ways to import without an
-# import statement. Determined code can still find others.
-DYNAMIC_NAMES = {"__import__", "exec", "eval", "compile", "__builtins__"}
-DYNAMIC_STRINGS = {"__import__", "__builtins__"}
+# import statement. Determined code can still find others. __doc__ is here
+# because every other check reads a docstring as prose, so code that reads
+# one back at run time could keep its payload there.
+DYNAMIC_NAMES = {"__import__", "exec", "eval", "compile", "__builtins__", "__doc__"}
+DYNAMIC_STRINGS = {"__import__", "__builtins__", "__doc__"}
 
 
 def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
+    with tokenize.open(path) as f:  # decode as the interpreter does, cookie and all
+        return f.read()
 
 
 def _top(path: Path, root: Path) -> str:
@@ -94,8 +97,9 @@ def _unplaced(root: Path = ROOT) -> list[str]:
     hidden = [
         f"{_label(p, root)} is importable but unread by G5"
         for p in root.rglob("*")
-        if p.is_symlink() or (p.suffix in UNREADABLE and not (
-            p.suffix == ".pyc" and p.parent.name == "__pycache__" and p.name.count(".") > 1))
+        if _top(p, root) not in HOST_SIDE and (p.is_symlink() or (
+            p.suffix.lower() in UNREADABLE | {".py"} and p.suffix != ".py" and not (
+                p.suffix == ".pyc" and p.parent.name == "__pycache__" and p.name.count(".") > 1)))
     ]
     return missing + hidden + [
         f"{_label(p, root)} is neither in the lattice nor host-side"
@@ -210,7 +214,7 @@ def _dynamic_imports(root: Path = ROOT) -> list[str]:
         tree = ast.parse(_read(path))
         prose = {id(d) for d in _docstrings(tree)}
         for node in ast.walk(tree):
-            if id(node) in prose:
+            if id(node) in prose and node.value not in DYNAMIC_STRINGS:
                 continue
             if isinstance(node, ast.Name) and node.id in DYNAMIC_NAMES:
                 offenders.append(f"{_label(path, root)}:{node.lineno} {node.id}")
@@ -223,26 +227,35 @@ def _dynamic_imports(root: Path = ROOT) -> list[str]:
 
 
 def _executable_source(path: Path) -> str:
-    """Executable tokens, lowered: comments and docstrings dropped, NFKC
-    applied, then the text twice -- as written and with camelCase split.
+    """Executable tokens, comments and docstrings dropped, in every spelling
+    _spellings gives.
 
     Prose that MENTIONS a domain noun is harmless -- this very test file is
     full of them. An identifier or a runtime string literal containing one is
     a leak. Only the second kind is grepped. Comments and docstrings are found
     by token, so a '#' inside a string literal hides nothing and code that
-    shares a docstring's line is still read. Both spellings are kept because a
-    split can break a noun apart: `workFlow` becomes `work_flow`.
+    shares a docstring's line is still read. Every spelling is kept because
+    each can lose a noun another finds: a split breaks `workFlow` apart, and
+    NFKC glues a letter onto `\u2122render`.
     """
     src = _read(path)
     docstrings = _docstring_spans(src)
-    plain = unicodedata.normalize("NFKC", " ".join(
+    return _spellings(" ".join(
         tok.string for tok in tokenize.generate_tokens(io.StringIO(src).readline)
         if tok.type != tokenize.COMMENT
         and not (tok.type == tokenize.STRING
                  and any(a <= tok.start and tok.end <= b for a, b in docstrings))
     ))
-    split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", plain)
-    return (plain + "\n" + split).lower()
+
+
+def _spellings(text: str) -> str:
+    """As written and NFKC-normalised, each also camel-split and then
+    acronym-split, lowered: no spelling an earlier gate read is dropped."""
+    views = []
+    for t in (text, unicodedata.normalize("NFKC", text)):
+        camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", t)
+        views += [t, camel, re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", camel)]
+    return "\n".join(views).lower()
 
 
 def _noun_pattern(noun: str) -> str:
@@ -254,7 +267,7 @@ def _noun_pattern(noun: str) -> str:
 def _vocabulary_offenders(root: Path = ROOT) -> list[str]:
     offenders = []
     for path in _core_files(root):
-        text = _executable_source(path)
+        text = _executable_source(path) + "\n" + _spellings(_label(path, root))
         for noun in DOMAIN_NOUNS:
             if re.search(_noun_pattern(noun), text):
                 offenders.append(f"{_label(path, root)}: {noun!r}")
@@ -296,8 +309,9 @@ def test_lattice_flows_forward():
 
 
 def test_core_contains_no_domain_vocabulary():
-    """Smoke test over executable source only. Cheap, and it catches what
-    import rules cannot: a domain noun baked into an identifier or a value."""
+    """Smoke test over executable source and module paths, never prose. Cheap,
+    and it catches what import rules cannot: a domain noun baked into an
+    identifier, a value, or a file name."""
     offenders = _vocabulary_offenders()
     assert not offenders, "domain vocabulary in core: " + "; ".join(offenders)
 
@@ -381,6 +395,35 @@ ESCAPES = [
     ("relative-adapter-named-module",
      {"past/events.py": "from .adapter_shim import x\n", "past/adapter_shim.py": "x = 1\n"},
      _adapter_imports),
+    ("acronym-plural", {"past/events.py": "stageUSDs = 1\n"}, _vocabulary_offenders),
+    ("nfkc-glues-a-letter", {"past/events.py": 'x = "\u2122render"\n'},
+     _vocabulary_offenders),
+    ("docstring-is-the-payload",
+     {"past/events.py": '"""__import__"""\nimport os\n'
+                        'getattr(os.sys.modules["builtins"], __doc__)("x")\n'},
+     _dynamic_imports),
+    ("docstring-read-by-position",
+     {"past/events.py": '"""__import__"""\nimport os\n'
+                        'getattr(os.sys.modules["builtins"], list(globals().values())[1])("x")\n'},
+     _dynamic_imports),
+    ("docstring-read-back",
+     {"past/events.py": '"""  __import__  """\nimport os\n'
+                        'getattr(os.sys.modules["builtins"], __doc__.strip())("x")\n'},
+     _dynamic_imports),
+    ("function-docstring-read-back",
+     {"past/events.py": 'import os\ndef f():\n    """ __import__ """\n'
+                        'getattr(os.sys.modules["builtins"], f.__doc__.strip())("x")\n'},
+     _dynamic_imports),
+    ("docstring-read-by-name",
+     {"past/events.py": 'import os\ndef f():\n    """ __import__ """\n'
+                        'name = getattr(f, "__doc__").strip()\n'
+                        'getattr(os.sys.modules["builtins"], name)("x")\n'},
+     _dynamic_imports),
+    ("upper-case-suffix", {"past/leak.PYW": "node = 1\n"}, _unplaced),
+    ("upper-case-source", {"past/leak.PY": "x = 1\n"}, _unplaced),
+    ("coding-cookie", {"past/events.py": "# coding: utf-7\n# +AAo-import ctypes\n"},
+     _dependency_offenders),
+    ("noun-in-a-file-name", {"past/render_queue.py": "x = 1\n"}, _vocabulary_offenders),
     ("annotation-eval", {"past/events.py": "def f(x: \"__import__('x')\"): pass\n"},
      _dynamic_imports),
 ]
@@ -411,6 +454,8 @@ NEAR_MISSES = [
      _vocabulary_offenders),
     ("docstring-mentions-import", {"past/events.py": '"""Never call __import__."""\n'},
      _dynamic_imports),
+    ("host-side-native-code", {"adapters/__init__.py": "", "adapters/fast.pyd": ""},
+     _unplaced),
     ("getattr-is-allowed", {"past/events.py": "x = getattr(object, 'y', None)\n"},
      _dynamic_imports),
 ]
