@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from hanish import Substrate
 from hanish.adapters.ci import CIAdapter
 
@@ -47,6 +49,16 @@ def _loaded_from_checkout(hanish_file: object) -> bool:
     )
 
 
+def _report(out: str) -> dict:
+    """The gate's check on one probe's output: it must have imported this
+    checkout's hanish."""
+    report = json.loads(out)
+    assert _loaded_from_checkout(report["hanish_file"]), (
+        f"probe imported {report['hanish_file']!r}, not {CHECKOUT_INIT}"
+    )
+    return report
+
+
 def test_cross_process_effect_once(tmp_path):
     env = _child_env()
     procs = [
@@ -60,10 +72,7 @@ def test_cross_process_effect_once(tmp_path):
     results = [p.communicate(timeout=120) for p in procs]
     for p, (out, err) in zip(procs, results, strict=True):
         assert p.returncode == 0, f"probe failed: {err}"
-        report = json.loads(out)
-        assert _loaded_from_checkout(report["hanish_file"]), (
-            f"probe imported {report['hanish_file']!r}, not {CHECKOUT_INIT}"
-        )
+        report = _report(out)
         assert report["accepted"] is True, f"unexpected probe output: {out!r}"
 
     sub = Substrate(tmp_path, observables=CIAdapter().observable_specs())
@@ -76,11 +85,13 @@ def test_cross_process_effect_once(tmp_path):
     assert len(matches) == 1                 # once. not twice. not zero.
 
 
-def test_a_shadowing_copy_is_caught(tmp_path):
-    """The check must fire on a real shadow. A copy of the package beside the
-    probe wins the import even with the repo root first on PYTHONPATH, because
-    a script's own folder is searched first. The copy works, so only the check
-    can tell it apart."""
+def test_a_shadowing_copy_is_caught(tmp_path, monkeypatch):
+    """The gate's own check must fire on a real shadow. A copy of the package
+    beside the probe wins the import even with the repo root first on
+    PYTHONPATH, because a script's own folder is searched first. The copy
+    works, so only the check can tell it apart. PYTHONSAFEPATH keeps that
+    folder off the search path, so this test alone unsets it."""
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     shutil.copytree(
         ROOT / "hanish", tmp_path / "hanish",
         ignore=shutil.ignore_patterns("__pycache__"),
@@ -97,4 +108,5 @@ def test_a_shadowing_copy_is_caught(tmp_path):
 
     assert report["accepted"] is True
     assert Path(report["hanish_file"]).resolve() == (tmp_path / "hanish" / "__init__.py").resolve()
-    assert not _loaded_from_checkout(report["hanish_file"])
+    with pytest.raises(AssertionError, match="probe imported"):
+        _report(result.stdout)

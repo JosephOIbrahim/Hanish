@@ -15,6 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = Path(__file__).with_name("_replay_probe.py")
 FIXTURE = Path(__file__).with_name("fixtures") / "replay_v1"
@@ -54,8 +56,10 @@ def _run(probe: Path, seed: int, fixture: Path) -> dict:
     return json.loads(result.stdout)
 
 
-def _probe(seed: int, fixture: Path) -> dict:
-    payload = _run(PROBE, seed, fixture)
+def _probe(seed: int, fixture: Path, probe: Path = PROBE) -> dict:
+    """The gate's run: the probe's payload, once it is known to come from this
+    checkout's hanish."""
+    payload = _run(probe, seed, fixture)
     assert _loaded_from_checkout(payload["hanish_file"]), (
         f"probe imported {payload['hanish_file']!r}, not {CHECKOUT_INIT}"
     )
@@ -84,11 +88,14 @@ def test_mixed_v1_v2_replay_is_hash_seed_independent(tmp_path):
     assert first["digest"] == second["digest"] == PINNED_V2_DIGEST
 
 
-def test_a_shadowing_copy_is_caught(tmp_path):
-    """The check must fire on a real shadow. A copy of the package beside the
-    probe wins the import even with the repo root first on PYTHONPATH, because
-    a script's own folder is searched first. The copy replays the pinned
-    history, so only the check can tell it apart."""
+def test_a_shadowing_copy_is_caught(tmp_path, monkeypatch):
+    """The gate's own check must fire on a real shadow. A copy of the package
+    beside the probe wins the import even with the repo root first on
+    PYTHONPATH, because a script's own folder is searched first. The copy
+    replays the pinned history, so only the check can tell it apart.
+    PYTHONSAFEPATH keeps that folder off the search path, so this test alone
+    unsets it."""
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
     shutil.copytree(
         ROOT / "hanish", tmp_path / "hanish",
         ignore=shutil.ignore_patterns("__pycache__"),
@@ -101,4 +108,5 @@ def test_a_shadowing_copy_is_caught(tmp_path):
 
     assert payload["digest"] == PINNED_V1_DIGEST
     assert Path(payload["hanish_file"]).resolve() == (tmp_path / "hanish" / "__init__.py").resolve()
-    assert not _loaded_from_checkout(payload["hanish_file"])
+    with pytest.raises(AssertionError, match="probe imported"):
+        _probe(1, fixture, probe)
