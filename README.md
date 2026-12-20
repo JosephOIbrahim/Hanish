@@ -3,8 +3,8 @@
 ### A scoreboard for the future — written in stone, tuned by the present.
 
 Hanish is a tiny piece of software that **writes predictions down, watches
-what actually happens, and keeps score** — without ever letting a broken
-recording or a missing answer turn into a lie.
+what actually happens, and keeps score**. It never lets a broken recording or
+a missing answer turn into a lie.
 
 Think of it as the smallest notebook that can't cheat itself.
 
@@ -13,11 +13,15 @@ python3 -m pytest tests/ -q      # v0.1.2 baseline: 41; the current suite must p
 python3 demo.py                  # three end-to-end scenarios, one read
 ```
 
+Neither command needs Hanish installed. The tests need only `pytest`, and the
+package itself needs nothing beyond the standard library of Python 3.11 or
+newer.
+
 ---
 
 ## Plain English, no jargon
 
-You're building something that depends on things *happening later* — a build
+You're building something that depends on things *happening later*: a build
 passing, a delivery arriving, a model being right.
 
 So you **write the expectation down first**:
@@ -25,42 +29,53 @@ So you **write the expectation down first**:
 > *"The required checks on this commit will pass." — 70%*
 
 Then the world runs. When the result arrives, Hanish **matches it against the
-expectation** and writes the verdict next to it — hit or miss.
+expectation** and writes the verdict next to it, hit or miss.
 
 Then it does the one thing almost nobody does: **it keeps every piece of paper
 forever, and it admits when it couldn't find one.** A missing answer is called
-`UNRESOLVABLE` — never quietly marked as a miss. That distinction is the whole
-point, and it's in the name of the game below.
+`UNRESOLVABLE`, and it is never quietly marked as a miss. That distinction is
+the whole point, and the rest of this page is about keeping it.
 
 **For the artist's eye:** think of Hanish as a *cognitive darkroom*. The ledger
-is the negative — append-only, light-tight, never retouched. `BLIND` versus
-`EXPOSED` isn't a metaphor: it *is* photography. `BLIND` requires complete,
-disjoint accounts of who saw the forecast and who could move its target, plus
-a named separation control and host attestation. Missing or uncertain proof
-defaults to `EXPOSED`. An exposed image may be interesting, but it cannot count
-as calibration.
+is the negative: append-only, light-tight and never retouched.
+
+`BLIND` versus `EXPOSED` isn't a metaphor; it *is* photography. `BLIND`
+requires complete, disjoint accounts of who saw the forecast and who could
+move its target, plus a named separation control and host attestation.
+Missing or uncertain proof defaults to `EXPOSED`. An exposed image may be
+interesting, but it cannot count as calibration.
 
 ---
 
 ## The shape of the system
 
-One lattice, oldest to newest. **No layer looks up.** The past can feed the
-future's vocabulary; the present composes them; adapters translate. A lower
-layer never reaches for a higher one.
+The core is one lattice, ordered from oldest to newest, and **no layer looks
+up**. The past can feed the future's vocabulary, and the present composes
+them. A lower layer never reaches for a higher one.
 
 ```mermaid
 flowchart LR
-    subgraph CORE
-        T[time<br/>now · parse] --> P[past<br/>ledgers · events]
-        P --> F[future<br/>claims · scoring]
-        F --> Pr[present<br/>the substrate]
+    subgraph CORE["core — standard library only, domain-blind"]
+        T["time<br/>now · parse"] --> P["past<br/>ledgers · events"]
+        P --> F["future<br/>claims · scoring"]
+        F --> Pr["present<br/>the substrate"]
     end
-    Pr --> AD[adapters<br/>translate]
-    AD --> CI[ci.py<br/>the only file that knows what a commit is]
+    subgraph HOST["host side — may speak a host's language"]
+        R["receipts.py<br/>hashed manifests"] --> AD["adapters<br/>ci · ci_cli · ci_receipt · omega"]
+    end
+    CORE --> AD
 ```
 
-The `time` layer knows one thing: what *now* is. `past` is what happened,
-`future` is what we claim, `present` is the machine that does the math.
+The `time` layer knows one thing, which is what *now* is. `past` holds what
+happened, `future` holds what we claim, and `present` is the machine that does
+the math.
+
+Everything that knows about a particular host sits outside the core. The
+adapters translate GitHub Actions (Host 0) and a deliberately hostile test host
+(Host Ω). `receipts.py` binds a receipt's payload bytes into a hashed manifest
+and applies the append-only calibration-exclusion policy. The core never
+imports any of them, and the domain-blindness gate (G5) checks that on every
+run.
 
 ## The loop — one forecast at a time
 
@@ -69,15 +84,20 @@ sequenceDiagram
     participant Host as the host system
     participant S as HANISH
     Host->>S: author(forecast) — "required checks pass" @ 70%
-    Host->>S: capture(observation) — the first valid result
-    S->>S: first valid terminal observation decides
-    S->>Host: verdict — HIT / MISS / UNRESOLVABLE
-    S->>S: Brier score lands in the ledger
+    Host->>S: capture(observation) — each result as it arrives
+    Host->>S: process() — at a query, a flush or a finalizer
+    Note over Host,S: the first valid terminal observation decides
+    S->>Host: outcome — RESOLVED as HIT or MISS, or UNRESOLVABLE
+    Note over Host,S: every outcome is appended<br/>a RESOLVED one carries its Brier score
 ```
 
-Nothing runs on a timer. **Resolution happens when someone asks** — `process()`
-at a query, a flush, a finalizer. Idle for three weeks and nothing rots; the
-next call drains the queue.
+Nothing runs on a timer. **Resolution happens when someone asks**: the host
+calls `process()` at a query, a flush or a finalizer. If the system sits idle
+for three weeks, nothing rots, and the next call drains the queue.
+
+An `UNRESOLVABLE` closure is housekeeping rather than a verdict, so valid
+in-time evidence that arrives later can still reopen it. A settled `RESOLVED`
+outcome never changes.
 
 ## The two directions, and why they must never swap
 
@@ -86,42 +106,53 @@ Confusing these two is how prediction systems rot.
 ```mermaid
 flowchart TD
     subgraph OUTWARD["OUTWARD — the substrate never raises into its host"]
-        A[malformed evidence arrives] --> B[counted, never thrown]
-        B --> C[losing an observation is OK. breaking a build is not.]
+        A["malformed evidence arrives"] --> B["it is counted, never thrown"]
+        B --> C["losing an observation is OK, breaking a build is not"]
     end
-    subgraph INWARD — fail closed
-        D[an observation is missing] --> E[UNRESOLVABLE]
-        E --> F[never MISS. absence proves nothing without a seal.]
+    subgraph INWARD["INWARD — fail closed"]
+        D["the horizon passes with no matching observation"] --> E{"sealed complete, on a channel that promises a value?"}
+        E -->|no| U["UNRESOLVABLE, never MISS"]
+        E -->|yes| M["MISS, because absence is now evidence"]
     end
 ```
 
-The **completeness seal** is what makes the second one real. At a natural
-boundary the host says *"this stream is finished, exactly N records."* Combined
-with a per-source sequence number, a gap is detectable. Without a seal,
-absence proves nothing — and Hanish says exactly that.
+The **completeness seal** is what makes the inward direction real. At a
+natural boundary the host says *"this stream is finished, with exactly N
+records."* Combined with a per-source sequence number, that makes a gap
+detectable.
+
+Even a seal is not always enough. Absence counts as a `MISS` only on a channel
+that promises a value; on a sporadic channel it stays `UNRESOLVABLE`. Without a
+seal, absence proves nothing, and Hanish says exactly that.
 
 ## The ledger — nothing is ever lost, nothing is ever faked
 
-One record per line, appended with `fsync`, never edited, never deleted.
-Everything else in the system is **derived** from these three files — so
-restart is free: reopen and rebuild.
+Each ledger holds one record per line. Records are appended with `fsync` and
+are never edited or deleted. Everything else in the system is **derived** from
+three files, the forecasts, evidence and outcomes ledgers, so a restart is
+free: reopen and rebuild.
 
-Damage is tolerated, counted, and surfaced — it never bricks a reopen:
+Damage is tolerated, counted and surfaced, and it never bricks a reopen.
 
 ```mermaid
 flowchart LR
-    L[the ledger] --> Q{how did a line die?}
-    Q -->|write cut mid-append| T[torn tail → truncated away<br/>tail_loss counted]
-    Q -->|bad line in the middle| C[corruption → skipped<br/>corrupted counted]
-    Q -->|future version record| V[fails loud<br/>never misread]
-    T --> S[the ledger stays open]
+    L["the ledger"] --> Q{"how did a line die?"}
+    Q -->|write cut mid-append| T["torn tail → truncated away<br/>tail_loss counted"]
+    Q -->|bad line in the middle| C["corruption → skipped<br/>corrupted counted"]
+    Q -->|record from a newer schema| V["fails loud<br/>never misread"]
+    T --> S["the ledger stays open"]
     C --> S
 ```
 
-A torn tail is a crash that cut a write in half — a physical accident. The
-system shrugs, counts it, keeps going. And because records carry a schema
-version, a record written by a *newer* Hanish fails loudly instead of being
-silently misread by an older one.
+A torn tail is a crash that cut a write in half, which is a physical accident.
+The system counts it and keeps going.
+
+A corrupt line in the middle of history is skipped and counted. A skipped
+observation leaves a gap in its source's sequence numbers, and that gap defeats
+any completeness seal, so a damaged line can never be laundered into a `MISS`.
+
+Records also carry a schema version. A record written by a *newer* Hanish fails
+loudly instead of being silently misread by an older one.
 
 ## The identities — don't collapse them
 
@@ -135,10 +166,10 @@ Collapsing any two of these corrupts calibration.
 | `epoch_ref` | which bounded stream emitted it | repository + workflow + run + attempt |
 | `world_ref` | what was known when authored | `world:sha256:<64 hex>` |
 
-Two CI attempts on one commit are **two events about one subject** — not
+Two CI attempts on one commit are **two events about one subject**, not
 duplicates. Only the first *valid* one scores. Retrying until green is the
-largest calibration-laundering vector there is; Hanish records the retry and
-does not let it rescore.
+largest calibration-laundering vector there is, so Hanish records the retry
+and does not let it rescore.
 
 ## The eight laws
 
@@ -159,7 +190,9 @@ Separating these tells a real failure from a confusing one.
 
 - **closure_rate** — did the bookkeeping actually finish?
 - **scoreable_rate** — did we *learn* anything?
-- **capture integrity** — accepted / duplicates / dropped / sealed epochs
+- **capture integrity** — did the evidence arrive intact? `status()` reports
+  what was accepted, duplicated and dropped, how many epochs are sealed, and
+  the conflict, tail-loss and corruption counts.
 
 ## The frontier
 
@@ -167,21 +200,22 @@ Historical correction: the 20-role harness was a design and operator-driven
 session, not an autonomous second host. Its first self-forecast,
 `f_c57a1c3bc61f`, was labelled `BLIND` even though its author directed work
 capable of moving the target gates. The evidence used a synthetic
-`run_id="flight-past"`; CI did not autonomously capture it. The gitignored raw
-root is unavailable, so Hanish does not invent its bytes, timestamps, or a
-receipt. The append-only policy record in
+`run_id="flight-past"`, and CI did not capture it autonomously.
+
+The gitignored raw root is unavailable, so Hanish does not invent its bytes,
+timestamps, or a receipt. The append-only policy record in
 `experiments/calibration-exclusions.jsonl` excludes it. The published
 calibration corpus therefore contains zero eligible samples.
 
-V0.2 turns the CI-compatible adapter into a real Host 0 path and publishes
+V0.2 turned the CI-compatible adapter into a real Host 0 path, and it publishes
 verified, immutable receipts for authoritative runs. Its operational forecast
 is deliberately `EXPOSED`: the first receipt proves capture and completeness,
 not calibration.
 
 ## Deliberately absent
 
-Not oversights. Each belongs to a later version; adding them now would freeze a
-design nothing has run against yet.
+These are not oversights. Each one belongs to a later version, and adding it
+now would freeze a design that nothing has run against yet.
 
 `decay` · `calibration buckets` · `Brier aggregation` · `tiers` · `promotion` ·
 `drift` · `model calls` · `distributed transport in the core` ·
