@@ -1,6 +1,8 @@
 """Immutable experiment-receipt primitives.
 
-This module is deliberately host-neutral and standard-library only.  It knows
+This module is host-side and standard-library only: it names git objects, and
+only adapters and tests import it, so the domain-blindness gate (G5) keeps it
+outside the core lattice.  It knows
 how to canonicalize JSON, bind a directory's payload bytes into a non-circular
 manifest, and apply the append-only calibration-exclusion policy.  Host
 adapters remain responsible for deciding which payloads a receipt requires,
