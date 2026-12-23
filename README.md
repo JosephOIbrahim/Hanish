@@ -106,7 +106,7 @@ An early prediction was labelled `BLIND`, but its author could affect the result
 
 <br>
 
-**What works today** is the record keeping. Every real run on GitHub Actions leaves a checked receipt.
+**What works today** is the record keeping. When a real run on GitHub Actions finishes cleanly, it leaves a checked receipt.
 
 **What comes next** is predictions made by a model that can't see or move the target.
 
