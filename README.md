@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# A scoreboard for predictions that can't cheat.
+# A prediction scoreboard that can't be gamed.
 
 Hanish writes a prediction down first, watches what happens, and keeps score.
 
@@ -132,7 +132,7 @@ An early prediction was labelled `BLIND`, but its author could affect the result
 python3 -m pytest tests/ -q
 ```
 
-The tests need `pytest`. For comparison, v0.1.2 baseline: 41 tests.
+The tests need `pytest`. All 259 should pass. For history, v0.1.2 baseline: 41 tests.
 
 The component formerly called **Prospect** is now **Hanish**. Historical wave prompts retain the former name.
 
@@ -142,4 +142,4 @@ The component formerly called **Prospect** is now **Hanish**. Historical wave pr
 
 ### License
 
-No license file yet.
+**There is no license file, so default copyright applies.**
