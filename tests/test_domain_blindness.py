@@ -51,7 +51,7 @@ DOMAIN_NOUNS = [
 STDLIB_OK = {
     "json", "os", "uuid", "hashlib", "dataclasses", "datetime", "enum",
     "typing", "pathlib", "__future__", "collections", "itertools",
-    "msvcrt", "fcntl", "time", "contextlib", "math",
+    "msvcrt", "fcntl", "time", "contextlib", "math", "re", "difflib",
 }
 
 # A tripwire, not a sandbox: it catches the plain ways to import without an

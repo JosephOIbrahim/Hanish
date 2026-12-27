@@ -133,6 +133,8 @@ class Ledger:
         self.tail_loss = 0
         self._physical_corrupted = 0
         self._semantic_corrupted = 0
+        #: (records before it, raw bytes) of each complete line that is no record.
+        self.damaged_lines: list[tuple[int, bytes]] = []
         self.generation_resets = 0
         self._records: list[dict] = []
         self._watermark = 0
@@ -198,7 +200,8 @@ class Ledger:
         self._file_identity = (stat.st_dev, stat.st_ino)
         self._file_mtime_ns = stat.st_mtime_ns
 
-    def _parse_complete_lines(self, data: bytes) -> list[dict]:
+    def _parse_complete_lines(self, data: bytes, before: int) -> list[dict]:
+        """``before``: how many records the ledger holds ahead of ``data``."""
         records: list[dict] = []
         lines = data.split(b"\n")
         for index, line in enumerate(lines):
@@ -210,6 +213,7 @@ class Ledger:
                 continue
             if not line.strip():
                 self._physical_corrupted += 1
+                self.damaged_lines.append((before + len(records), line))
                 continue
             try:
                 decoded = json.loads(
@@ -220,9 +224,11 @@ class Ledger:
                 )
             except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
                 self._physical_corrupted += 1
+                self.damaged_lines.append((before + len(records), line))
                 continue
             if not isinstance(decoded, dict):
                 self._physical_corrupted += 1
+                self.damaged_lines.append((before + len(records), line))
                 continue
             records.append(decoded)
         return records
@@ -240,7 +246,8 @@ class Ledger:
             self.tail_loss += 1
 
         self._physical_corrupted = 0
-        records = self._parse_complete_lines(data)
+        self.damaged_lines.clear()
+        records = self._parse_complete_lines(data, 0)
         self._records = records
         self._count = len(records)
         self._watermark = len(data)
@@ -297,7 +304,7 @@ class Ledger:
             size = boundary
             self.tail_loss += 1
 
-        records = self._parse_complete_lines(tail)
+        records = self._parse_complete_lines(tail, self._count)
         for record in records:
             self._remember(record)
         self._count += len(records)

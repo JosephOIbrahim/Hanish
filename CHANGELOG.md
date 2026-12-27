@@ -3,6 +3,36 @@
 All notable changes to Hanish. Append-only, like the ledgers: a correction is
 a new entry, never an edit to an old one.
 
+## 0.2.2 — damage can't change an answer
+
+**Fixed.** Hanish skips a damaged line in `evidence.jsonl`, as it should. But
+what came after the line was then read as if the line had never been there:
+
+- The retry behind a damaged first result decided. A `MISS` became a `HIT`, or
+  the other way round. That could also happen to a settled forecast when its
+  outcome's line was damaged too.
+- A seal turned a damaged result into absence, and so into a `MISS`, when the
+  result carried no `source_seq` or came from another source than the seal.
+
+Now a damaged line that may have held a result for a forecast holds back every
+result captured after it, and no seal turns it into absence. If the source sends
+the lost result again, that one decides. If it doesn't, the forecast closes as
+`UNRESOLVABLE`.
+
+A damaged line holds nothing back when it clearly was a seal, or about another
+subject or observable. The names in the line are read for that, never its value.
+Numbered results from an observable's only source also still decide when no
+number before them is missing.
+
+**What it can't see.** A line whose bytes changed and that is still a valid
+record looks like any other record. The ledgers carry no checksums.
+
+Nothing changes for a ledger without damage, for settled outcomes whose line is
+whole, or for the files on disk. The core now also imports `re` and `difflib`
+from the standard library, and the test that lists its imports names them.
+
+The suite grows from 259 tests to 274. Nine of the fifteen new ones fail on 0.2.1.
+
 ## 0.2.1 — the gates bite
 
 The runtime is unchanged. No record, ledger, scoring rule or public API moves,

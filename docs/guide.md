@@ -158,6 +158,14 @@ The system counts it and keeps going.
 A corrupt line in the middle of history is skipped and counted. A skipped
 observation leaves a gap in its source's sequence numbers, and that gap defeats
 any completeness seal, so a damaged line can never be laundered into a `MISS`.
+Damage can't pass off a later result as the first one either. If the damaged line
+may have held a result for a forecast, nothing captured after it decides that
+forecast. It waits for the lost result to be sent again, or closes as
+`UNRESOLVABLE`.
+
+A damaged line about another subject or observable holds nothing back. A line
+that changed and is still a valid record can't be told from a true one, because
+the ledgers carry no checksums.
 
 Records also carry a schema version. A record written by a *newer* Hanish fails
 loudly instead of being silently misread by an older one.
