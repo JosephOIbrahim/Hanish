@@ -175,10 +175,14 @@ def test_a_deeply_nested_line_is_damage_or_a_torn_tail(tmp_path, end):
     sub.evidence_l.path.write_bytes(b'{"a": ' + b"[" * 100_000 + end)
 
     reopened = Substrate(tmp_path, specs())
-    assert reopened.evidence_l.corrupted == 1
-    assert len(reopened.evidence_l) == 0
+    ledger = reopened.evidence_l
+    # Python's version and stack size decide whether the depth can be judged. If
+    # it can, this record was cut short, so without a newline it is a torn tail.
+    torn = not end and ledger.tail_loss == 1
+    assert (ledger.corrupted, ledger.tail_loss) == ((0, 1) if torn else (1, 0))
+    assert len(ledger) == 0
     assert reopened.capture(result("r1"))
-    assert answer(reopened) == "open"
+    assert answer(reopened) == ("HIT" if torn else "open")
 
 
 def test_live_and_reopened_agree_about_a_held_result(tmp_path):
