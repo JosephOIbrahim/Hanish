@@ -13,10 +13,7 @@ Hanish writes a prediction down first, watches what happens, and keeps score.
 
 <a href="#01-demo"><img src="assets/readme/watch-the-demo.svg" alt="Watch the demo" height="64"></a>
 
-<sub>v0.2.2 · Needs Python 3.11 or newer. Nothing else to install.</sub>
-
-> [!WARNING]
-> **v0.2.2 has known problems.** Use [v0.2.1](https://github.com/JosephOIbrahim/Hanish/releases/tag/v0.2.1) until v0.2.3 is out. [What is wrong](https://github.com/JosephOIbrahim/Hanish/releases/tag/v0.2.2)
+<sub>v0.2.3 · Needs Python 3.11 or newer. Nothing else to install.</sub>
 
 <br>
 
@@ -135,7 +132,7 @@ An early prediction was labelled `BLIND`, but its author could affect the result
 python3 -m pytest tests/ -q
 ```
 
-The tests need `pytest`. All 274 should pass. For history, v0.1.2 baseline: 41 tests.
+The tests need `pytest`. All 307 should pass. For history, v0.1.2 baseline: 41 tests.
 
 The component formerly called **Prospect** is now **Hanish**. Historical wave prompts retain the former name.
 

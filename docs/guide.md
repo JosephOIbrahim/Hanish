@@ -146,26 +146,53 @@ Damage is tolerated, counted and surfaced, and it never bricks a reopen.
 flowchart LR
     L["the ledger"] --> Q{"how did a<br/>line die?"}
     Q -->|write cut mid-append| T["torn tail →<br/>truncated away<br/>tail_loss<br/>counted"]
-    Q -->|bad line in the middle| C["corruption →<br/>skipped<br/>corrupted<br/>counted"]
+    Q -->|damaged line| C["corruption →<br/>skipped<br/>corrupted<br/>counted"]
     Q -->|record from a<br/>newer schema| V["fails loud<br/>never misread"]
     T --> S["the ledger<br/>stays open"]
     C --> S
 ```
 
 A torn tail is a crash that cut a write in half, which is a physical accident.
-The system counts it and keeps going.
+The system counts it and keeps going. A last line that holds a whole record and
+only lacks its newline is not torn: it gets the newline and is read.
 
-A corrupt line in the middle of history is skipped and counted. A skipped
-observation leaves a gap in its source's sequence numbers, and that gap defeats
-any completeness seal, so a damaged line can never be laundered into a `MISS`.
-Damage can't pass off a later result as the first one either. If the damaged line
-may have held a result for a forecast, nothing captured after it decides that
-forecast. It waits for the lost result to be sent again, or closes as
-`UNRESOLVABLE`.
+**Damage means a line that doesn't parse as a JSON object.** It is skipped and
+counted, and nothing is read from it. A line with `NaN` or `Infinity`, which
+0.1.2 could write, is skipped and counted too, but it isn't damage. A damaged
+line could have held anything, so:
 
-A damaged line about another subject or observable holds nothing back. A line
-that changed and is still a valid record can't be told from a true one, because
-the ledgers carry no checksums.
+| Damaged ledger | What no longer happens |
+| --- | --- |
+| `evidence.jsonl` | Results recorded after the first damaged line decide nothing. Results recorded before it still decide. No forecast is scored `MISS` because nothing arrived. |
+| `outcomes.jsonl` | No forecast gets a new verdict, `HIT` or `MISS`. The lost line may have been its verdict. |
+
+Forecasts left open close as `UNRESOLVABLE` after their horizon. Outcomes that
+can still be read stay as they are. Sending a result again doesn't clear this,
+and neither do sequence numbers.
+
+**This lasts for the life of the ledger, new forecasts included.** A capture may
+carry any arrival time, so a line's place can't show which forecasts its result
+could have answered. Start a new ledger in a new directory for new forecasts,
+and keep the old one as it is: taking the damaged line out would let a later
+result pass as the first.
+
+**What isn't noticed.** The ledgers carry no checksums, so these can change an
+answer with nothing held back:
+
+- **Damage that still parses as a JSON object**, such as a changed value or
+  name. The line is read as 0.2.1 reads it. A record this reader can't use is
+  counted in `corrupted` and skipped, and later results still decide. If the
+  lost record had a sequence number, its gap keeps a sealed stream from scoring
+  a `MISS`. Without one, nothing shows that it is gone.
+- **Lines that are removed or moved.**
+- **Zeros or a cut at the end that take whole lines.** At most they are counted
+  once, as one torn tail or one damaged line, however many lines are gone. A cut
+  between two lines isn't counted at all.
+- **A last line damaged both in its record and at its newline**, which also looks
+  like a torn tail.
+- **A damaged forecast line.** Nothing is held back. A lost amendment leaves the
+  forecast `BLIND`. A lost forecast can be authored again with another rule, and
+  an outcome recorded for the old one then shows under the new one.
 
 Records also carry a schema version. A record written by a *newer* Hanish fails
 loudly instead of being silently misread by an older one.

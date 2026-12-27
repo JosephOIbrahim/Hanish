@@ -20,10 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
-from collections.abc import Iterator
 from dataclasses import replace
-from difflib import SequenceMatcher
 from pathlib import Path
 
 from ..future.claims import (
@@ -63,39 +60,6 @@ _VALUE_TYPES = {
 }
 
 
-
-def _quoted(name: str) -> bytes:
-    """A name as it stands in a ledger line."""
-    return json.dumps(name).encode()
-
-
-def _named(line: bytes, field: str) -> set[bytes]:
-    """The strings a line, damaged or not, gives for ``field``."""
-    return set(re.findall(rb'"%s"\s*:\s*("(?:[^"\\]|\\.)*")' % field.encode(), line))
-
-
-def _is_copy_of(line: bytes, event: ObservationEvent) -> bool:
-    return _quoted(event.event_id) in _named(line, "event_id") and _quoted(
-        event.source_ref
-    ) in _named(line, "source_ref")
-
-
-def _names_another(line: bytes, field: str, name: str, known: set[bytes], whole: bool) -> bool:
-    """True when the line's ``field`` is surely another name than ``name``.
-
-    In a damaged line the name itself may be damaged. One that nothing else
-    carries and that still looks like ``name`` may have been ``name``.
-    """
-    ours = _quoted(name)
-    found = _named(line, field)
-    if not found or ours in found:
-        return False
-    return whole or all(
-        other in known or SequenceMatcher(None, other, ours, autojunk=False).ratio() <= 0.5
-        for other in found
-    )
-
-
 class Substrate:
     """File-backed, derived state. Everything is derived from the three
     ledgers, so restart is free: reopen and rebuild."""
@@ -122,10 +86,8 @@ class Substrate:
         self._observations: list[ObservationEvent] = []
         self._observation_payloads: dict[tuple, dict] = {}
         self._observations_by_key: dict[tuple, list[ObservationEvent]] = {}
-        self._subjects: set[bytes] = set()           # every subject a whole record names
         self._evidence_count = 0                     # evidence records read so far
-        self._position: dict[tuple, int] = {}        # dedup key -> its place among them
-        self._unusable_evidence: list[tuple] = []    # (place, line, True): JSON, no valid record
+        self._held: set[tuple] = set()               # dedup keys read after damage
         self._sequence_values: dict[tuple, list[object]] = {}
         self._sequence_invalid: set[tuple] = set()
         self._seals: dict[tuple, CompletenessSeal] = {}   # (source_ref, epoch_ref)
@@ -172,10 +134,8 @@ class Substrate:
         self._exposure_quarantined.clear()
         self._seen.clear()
         self._observations.clear()
-        self._subjects.clear()
         self._evidence_count = 0
-        self._position.clear()
-        self._unusable_evidence.clear()
+        self._held.clear()
         self._observation_payloads.clear()
         self._observations_by_key.clear()
         self._sequence_values.clear()
@@ -415,11 +375,6 @@ class Substrate:
         if key is not None:
             self._sequence_invalid.add(key)
 
-    def _mark_unusable(self, record: dict) -> None:
-        line = json.dumps(record).encode()
-        self._unusable_evidence.append((self._evidence_count, line, True))
-        self._mark_raw_stream_invalid(record)
-
     def _ingest_observation(self, event: ObservationEvent, record: dict) -> None:
         existing = self._observation_payloads.get(event.dedup_key)
         if existing is not None:
@@ -430,10 +385,13 @@ class Substrate:
             return
 
         self._seen.add(event.dedup_key)
-        self._position[event.dedup_key] = self._evidence_count
+        # A damaged line is read for nothing but its place. It may have held
+        # any result, so what was recorded after the first one decides nothing.
+        damage = self.evidence_l.first_damaged
+        if damage is not None and self._evidence_count > damage:
+            self._held.add(event.dedup_key)
         self._observation_payloads[event.dedup_key] = dict(record)
         self._observations.append(event)
-        self._subjects.add(_quoted(event.subject_ref))
         key = (event.subject_ref, event.observable)
         self._observations_by_key.setdefault(key, []).append(event)
 
@@ -466,7 +424,7 @@ class Substrate:
         self._evidence_count += 1
         version = self._record_version(record, self.evidence_l)
         if version is None:
-            self._mark_unusable(record)
+            self._mark_raw_stream_invalid(record)
             return
         kind = record.get("_kind")
         payload = _without_envelope(record)
@@ -475,11 +433,11 @@ class Substrate:
                 event = observation_from_dict(payload)
             except (KeyError, TypeError, ValueError):
                 self.evidence_l.mark_semantic_corruption()
-                self._mark_unusable(record)
+                self._mark_raw_stream_invalid(payload)
                 return
             if not self._event_well_formed(event):
                 self.evidence_l.mark_semantic_corruption()
-                self._mark_unusable(record)
+                self._mark_raw_stream_invalid(payload)
                 return
             before = self.identity_conflicts
             self._ingest_observation(event, record)
@@ -491,11 +449,11 @@ class Substrate:
                 seal = seal_from_dict(payload, schema_version=version)
             except (KeyError, TypeError, ValueError):
                 self.evidence_l.mark_semantic_corruption()
-                self._mark_unusable(record)
+                self._mark_raw_stream_invalid(payload)
                 return
             if not self._seal_well_formed(seal):
                 self.evidence_l.mark_semantic_corruption()
-                self._mark_unusable(record)
+                self._mark_raw_stream_invalid(payload)
                 return
             before = self.seal_conflicts
             self._ingest_seal(seal, record, version)
@@ -503,7 +461,7 @@ class Substrate:
                 self.evidence_l.mark_semantic_corruption()
             return
         self.evidence_l.mark_semantic_corruption()
-        self._mark_unusable(record)
+        self._mark_raw_stream_invalid(payload)
 
     def _merge_evidence_tail(self, records: tuple[dict, ...]) -> None:
         for record in records:
@@ -584,7 +542,6 @@ class Substrate:
         )
         key = (f.subject_ref, f.resolution.observable)
         self.index.setdefault(key, []).append(f.forecast_id)
-        self._subjects.add(_quoted(f.subject_ref))
         self._cursor_by_forecast[f.forecast_id] = 0
         self._dirty[f.forecast_id] = None
 
@@ -957,6 +914,8 @@ class Substrate:
 
     def _resolve_from_evidence(self) -> list[Outcome]:
         produced: list[Outcome] = []
+        if self.outcomes_l.first_damaged is not None:
+            return produced  # the lost line may have settled any forecast
         dirty = tuple(self._dirty)
         self._dirty.clear()
         for forecast_id in dirty:
@@ -972,6 +931,8 @@ class Substrate:
             cursor = min(self._cursor_by_forecast.get(forecast_id, 0), len(observations))
             while cursor < len(observations):
                 observation = observations[cursor]
+                if observation.dedup_key in self._held:
+                    break  # read after a damaged line, as is all that follows
                 cursor += 1
                 self.evidence_comparisons += 1
                 try:
@@ -991,8 +952,6 @@ class Substrate:
                     if (observation.dedup_key, forecast_id) not in self._invalid:
                         self._invalid.add((observation.dedup_key, forecast_id))
                         self.invalid_compare += 1
-                    continue
-                if self._damage_may_hide_an_earlier_one(observation):
                     continue
                 assert (
                     forecast.resolution.adjudication
@@ -1015,62 +974,6 @@ class Substrate:
                     break
             self._cursor_by_forecast[forecast_id] = cursor
         return produced
-
-    def _damaged_results(self, subject_ref: str, observable: str) -> Iterator[tuple[int, bytes]]:
-        """(place, line) of each damaged evidence line that may have held a
-        result for ``observable`` on ``subject_ref``.
-
-        The line's value is never read. Its names are, only to rule it out: it
-        was a seal, or it belongs to another subject or observable.
-        """
-        lines = [(at, line, False) for at, line in self.evidence_l.damaged_lines]
-        for at, line, whole in lines + self._unusable_evidence:
-            kinds = _named(line, "_kind")
-            if b'"seal"' in kinds and b'"observation"' not in kinds:
-                continue
-            if _names_another(line, "subject_ref", subject_ref, self._subjects, whole):
-                continue
-            known = {_quoted(name) for name in self.observables}
-            if _names_another(line, "observable", observable, known, whole):
-                continue
-            yield at, line
-
-    def _damage_may_hide_an_earlier_one(self, observation: ObservationEvent) -> bool:
-        """True when a damaged evidence line may have held an earlier result.
-
-        A damaged line is skipped, so the retry behind it would look like the
-        first result and decide the forecast the other way. An observation
-        captured after such a line decides nothing, and the forecast stays open
-        until it closes as UNRESOLVABLE. Two things clear it: it is the damaged
-        result, sent again, or its source is the only one and numbers its
-        results with none missing before it.
-        """
-        position = self._position[observation.dedup_key]
-        return any(
-            at < position and not _is_copy_of(line, observation)
-            for at, line in self._damaged_results(observation.subject_ref, observation.observable)
-        ) and not self._nothing_missing_before(observation)
-
-    def _damage_may_hide_any(self, f: Forecast) -> bool:
-        """True when a damaged evidence line may have held a result for ``f``
-        that was not sent again. Then its absence is no evidence."""
-        key = (f.subject_ref, f.resolution.observable)
-        return any(
-            not any(_is_copy_of(line, event) for event in self._observations_by_key.get(key, ()))
-            for _, line in self._damaged_results(*key)
-        )
-
-    def _nothing_missing_before(self, observation: ObservationEvent) -> bool:
-        seq = observation.source_seq
-        spec = self.observables.get(observation.observable)
-        stream_key = self._stream_key(
-            observation.source_ref, observation.epoch_ref, observation.subject_ref
-        )
-        if seq is None or stream_key is None or spec is None or len(spec.sources) != 1:
-            return False
-        seen = self._sequence_values[stream_key]
-        earlier = {v for v in seen[: seen.index(seq)] if v is not None and v < seq}
-        return len(earlier) == seq - 1
 
     def _score(self, f: Forecast, obs: ObservationEvent) -> Outcome:
         held = compare(obs.value, f.resolution.comparator, f.resolution.threshold)
@@ -1170,8 +1073,8 @@ class Substrate:
         spec = self.observables.get(f.resolution.observable)
         if spec is None or not spec.sources:
             return False                        # channel identity unknown: fail closed
-        if self._damage_may_hide_any(f):
-            return False                        # a lost line may be the missing result
+        if (self.evidence_l.first_damaged, self.outcomes_l.first_damaged) != (None, None):
+            return False                        # a lost line may be a result or a verdict
         allowed = spec.sources
         for (source_ref, epoch_ref), seal in self._seals.items():
             if not seal.complete:

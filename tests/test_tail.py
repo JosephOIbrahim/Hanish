@@ -131,15 +131,17 @@ def test_a_retry_never_decides_in_place_of_a_damaged_first_result(
     assert out == []
     assert reopened.process(at="2100-01-01T00:00:00+00:00")[0].terminal is Terminal.UNRESOLVABLE
 
-    # The source sends the lost result again: it decides, also after a reopen.
+    # The lost result sent again is read after the damage, so it decides nothing.
     reopened.capture(result)
+    assert reopened.process() == []
     again = Substrate(tmp_path, observables=ci.observable_specs())
-    assert [o.verdict for o in again.process()] == [Verdict.HIT if first else Verdict.MISS]
+    assert again.process() == []
+    assert again.outcomes[f.forecast_id].terminal is Terminal.UNRESOLVABLE
     assert again.status()["capture"]["process_errors"] == 0
 
 
-def test_a_damaged_line_elsewhere_leaves_other_forecasts_alone(tmp_path):
-    """A damaged line about another subject holds nothing back."""
+def test_a_damaged_line_about_another_subject_holds_too(tmp_path):
+    """Nothing is read from a damaged line, its subject included."""
     ci, sub, f = build(tmp_path)
     sub.author(f)
     sub.capture(ci.checks_result("0" * 40, "480", 1, passed=False))
@@ -148,7 +150,7 @@ def test_a_damaged_line_elsewhere_leaves_other_forecasts_alone(tmp_path):
 
     reopened = Substrate(tmp_path, observables=ci.observable_specs())
     assert reopened.evidence_l.corrupted == 1
-    assert [o.verdict for o in reopened.process()] == [Verdict.HIT]
+    assert reopened.process() == []
     assert reopened.status()["capture"]["process_errors"] == 0
 
 
@@ -156,8 +158,6 @@ def test_a_damaged_line_elsewhere_leaves_other_forecasts_alone(tmp_path):
     "old, new",
     [
         (SHA.encode(), b"ab#123"),            # the subject's own name is damaged
-        (b'"value": false', b'"value": "no"'),  # whole JSON, no valid result
-        (b'"_v": 1', b'"_v": 0'),             # whole JSON, no valid version
     ],
 )
 def test_a_line_damaged_in_other_places_holds_the_retry_back_too(tmp_path, old, new):
@@ -203,7 +203,4 @@ def test_a_seal_never_turns_a_damaged_result_into_absence(tmp_path, sent_again):
     if sent_again:
         reopened.capture(result)
     out = reopened.process(at="2100-01-01T00:00:00+00:00")
-    if sent_again:
-        assert [o.verdict for o in out] == [Verdict.HIT]
-    else:
-        assert [o.terminal for o in out] == [Terminal.UNRESOLVABLE]
+    assert [o.terminal for o in out] == [Terminal.UNRESOLVABLE]

@@ -10,12 +10,16 @@ Two kinds of physical damage, two responses:
 
     TORN TAIL    a write that died mid-append. The final line is partial.
                  It is truncated away and counted (tail_loss). The ledger
-                 never contained a valid record there.
-    CORRUPTION   a bad line in the middle of history. It is skipped and
-                 counted (corrupted), never silently interpreted. The rest
-                 of the ledger stands; a skipped observation shows up as a
-                 source_seq gap and defeats any completeness seal, so a
-                 damaged line can never be laundered into a MISS.
+                 never contained a valid record there. A final line that
+                 holds a whole record is no partial write: it is closed
+                 with a newline and read like any other line.
+    CORRUPTION   a line that doesn't parse as a JSON object. It is skipped
+                 and counted (corrupted), never silently interpreted. The
+                 ledger remembers where the first such line is, and the
+                 substrate limits what it decides from then on.
+
+A line that parses is not damage, whatever it holds. The ledgers carry no
+checksums, so damage that still parses isn't noticed.
 
 Records carry a schema version tag (LEDGER_SCHEMA). A record without one is
 read as v1. A record with a HIGHER version fails loud -- older code must
@@ -84,6 +88,18 @@ class AtomicAppendResult:
     reset: bool = False
 
 
+def _holds_a_record(tail: bytes) -> bool:
+    """True when an unterminated final line holds a whole JSON object. A write
+    cut inside its record can't leave one."""
+    try:
+        record, _ = json.JSONDecoder().raw_decode(tail.decode("latin-1").lstrip())
+    except RecursionError:
+        return True  # too deep to judge: keep it, to be counted as damage
+    except ValueError:
+        return False
+    return isinstance(record, dict)
+
+
 class _lock:
     """Cross-process append lock. A .lock file sits beside the ledger. The OS
     releases the lock when the holding process dies, so a crashed writer can
@@ -133,8 +149,8 @@ class Ledger:
         self.tail_loss = 0
         self._physical_corrupted = 0
         self._semantic_corrupted = 0
-        #: (records before it, raw bytes) of each complete line that is no record.
-        self.damaged_lines: list[tuple[int, bytes]] = []
+        #: How many records stand before the first damaged line, if any.
+        self.first_damaged: int | None = None
         self.generation_resets = 0
         self._records: list[dict] = []
         self._watermark = 0
@@ -191,6 +207,11 @@ class Ledger:
             key = tuple(record.get(field) for field in fields)
             index.setdefault(key, []).append(record)
 
+    def _damaged(self, records_before: int) -> None:
+        self._physical_corrupted += 1
+        if self.first_damaged is None:
+            self.first_damaged = records_before
+
     def _identity(self) -> tuple[int, int]:
         stat = self.path.stat()
         return (stat.st_dev, stat.st_ino)
@@ -212,23 +233,23 @@ class Ledger:
             if index == len(lines) - 1 and line == b"":
                 continue
             if not line.strip():
-                self._physical_corrupted += 1
-                self.damaged_lines.append((before + len(records), line))
+                self._damaged(before + len(records))
                 continue
+            non_finite: list[str] = []
             try:
                 decoded = json.loads(
-                    line.decode("utf-8", "strict").strip(),
-                    parse_constant=lambda value: (_ for _ in ()).throw(
-                        ValueError(f"non-finite JSON number {value}")
-                    ),
+                    line.decode("utf-8", "strict").strip(), parse_constant=non_finite.append
                 )
-            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-                self._physical_corrupted += 1
-                self.damaged_lines.append((before + len(records), line))
+            except (ValueError, RecursionError):
+                self._damaged(before + len(records))
                 continue
             if not isinstance(decoded, dict):
+                self._damaged(before + len(records))
+                continue
+            if non_finite:
+                # NaN and Infinity, which 0.1.2 wrote: no record we can use,
+                # and no damage either.
                 self._physical_corrupted += 1
-                self.damaged_lines.append((before + len(records), line))
                 continue
             records.append(decoded)
         return records
@@ -239,6 +260,11 @@ class Ledger:
             data = fh.read()
 
         if data and not data.endswith(b"\n"):
+            if _holds_a_record(data[data.rfind(b"\n") + 1:]):
+                self._write_durable("\n")
+                data += b"\n"
+
+        if data and not data.endswith(b"\n"):
             boundary = data.rfind(b"\n") + 1
             with open(self.path, "r+b") as fh:
                 fh.truncate(boundary)
@@ -246,7 +272,7 @@ class Ledger:
             self.tail_loss += 1
 
         self._physical_corrupted = 0
-        self.damaged_lines.clear()
+        self.first_damaged = None
         records = self._parse_complete_lines(data, 0)
         self._records = records
         self._count = len(records)
@@ -290,6 +316,12 @@ class Ledger:
             return LedgerSyncResult(tuple(records), reset=True)
         if not tail:
             return LedgerSyncResult(())
+
+        if not tail.endswith(b"\n"):
+            if _holds_a_record(tail[tail.rfind(b"\n") + 1:]):
+                self._write_durable("\n")
+                tail += b"\n"
+                size += 1
 
         if not tail.endswith(b"\n"):
             relative_boundary = tail.rfind(b"\n") + 1
@@ -457,11 +489,10 @@ class Ledger:
         share one critical section, so a concurrent writer's record can
         never be eaten by a truncate computed from a stale read.
 
-        A final line that cannot be parsed -- or that is only whitespace,
-        which is what a write that died before its newline can look like --
-        is a torn tail. It is truncated away and counted (tail_loss); the
-        ledger never contained a valid record there. On a non-final line it
-        is corruption: skipped and counted (corrupted), never fabricated.
+        An unterminated final line that holds no whole record is a torn tail.
+        It is truncated away and counted (tail_loss); one that holds a record
+        gets its newline. A complete line that is no JSON object is
+        corruption: skipped and counted (corrupted), never fabricated.
         Either way the ledger stays open -- a damaged byte is not allowed
         to brick a rebuild.
 
@@ -494,7 +525,7 @@ class Ledger:
                 )
                 if isinstance(record, dict):
                     yield record
-            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            except (ValueError, RecursionError):
                 continue
 
     def __len__(self) -> int:

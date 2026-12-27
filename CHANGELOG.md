@@ -3,6 +3,60 @@
 All notable changes to Hanish. Append-only, like the ledgers: a correction is
 a new entry, never an edit to an old one.
 
+## 0.2.3 — nothing is read from a damaged line
+
+**What 0.2.2 got wrong.** It read the names inside a damaged line to judge
+whether the line could have hidden a result, and let sequence numbers or a
+resent result clear the doubt.
+
+- One damaged byte could still turn a `MISS` into a `HIT`, or the other way
+  round: through a retry numbered from 1 again, two lines merged into one and
+  one of them resent, a `metadata` key named like a record field, or the newline
+  at the end of the newest line.
+- A live process and a reopened one could answer differently.
+- Whole records that a reader couldn't use, from an unlisted source or with
+  another value type, held back later results in a ledger with no damage. 0.2.1
+  did not do this.
+- With a damaged line, the time to resolve grew with the square of the ledger.
+
+**Now one rule: only a line that doesn't parse as a JSON object is damage.** It
+is skipped and only its place is kept.
+
+- In `evidence.jsonl`, results recorded before the first damaged line decide as
+  before. Results recorded after it decide nothing, and nothing is scored `MISS`
+  for being absent.
+- In `outcomes.jsonl`, after a damaged line no forecast gets a new `HIT` or
+  `MISS`. Before, a lost verdict could be decided again the other way, a sealed
+  `MISS` turning into a `HIT`; 0.2.1 does that too.
+- Every line that parses is treated as in 0.2.1. So are lines with `NaN` or
+  `Infinity`, which 0.1.2 could write: they are counted and skipped, and aren't
+  damage.
+- A last line that holds a whole record but no newline is kept and given one,
+  instead of being truncated as a torn tail.
+- A deeply nested line is counted as damage. It raised `RecursionError`.
+
+**What it gives up.** Nothing recorded after a damaged line reaches a verdict,
+for forecasts about any subject and for forecasts made later. Resending
+the result no longer helps, and neither do sequence numbers. Start a new ledger
+in a new directory.
+
+**What it doesn't see.** This is wider than in 0.2.2. **Damage that still parses
+as a JSON object isn't noticed**, even where no capture could have written the
+line, such as one with a field renamed. Neither are removed or moved lines, a cut
+or zeros that take whole lines at the end, or a damaged forecast line. Each of
+these can change an answer. The guide lists them. The ledgers carry no
+checksums.
+
+On 500 random ledgers without damage, in which no writer died just before a
+newline, the answers match 0.2.1. There is no format change and no new public
+method. The core no longer imports `re` or `difflib`. The `damaged_lines` list
+that 0.2.2 put on `Ledger` is replaced by `first_damaged`, a record count.
+
+This is the first release under the Apache License 2.0; `LICENSE` and `NOTICE`
+come with it.
+
+The suite grows from 274 tests to 307. Tests that expected a resent result, or a
+line about another subject, to clear damage now expect it to hold.
 ## License — Apache 2.0
 
 Hanish had no license file. It is now under the Apache License 2.0, with the
