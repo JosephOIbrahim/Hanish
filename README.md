@@ -145,4 +145,4 @@ The component formerly called **Prospect** is now **Hanish**. Historical wave pr
 
 ### License
 
-**There is no license file, so default copyright applies.**
+**[Apache 2.0](LICENSE).** See also the [notice](NOTICE).

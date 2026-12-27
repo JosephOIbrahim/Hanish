@@ -3,6 +3,11 @@
 All notable changes to Hanish. Append-only, like the ledgers: a correction is
 a new entry, never an edit to an old one.
 
+## License — Apache 2.0
+
+Hanish had no license file. It is now under the Apache License 2.0, with the
+full text in `LICENSE`. No code changes.
+
 ## Correction to 0.2.2 — safer answers from a damaged ledger
 
 The heading below says more than 0.2.2 does. A damaged line that is still a
