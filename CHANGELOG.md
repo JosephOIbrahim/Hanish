@@ -3,6 +3,12 @@
 All notable changes to Hanish. Append-only, like the ledgers: a correction is
 a new entry, never an edit to an old one.
 
+## Correction to 0.2.2 — safer answers from a damaged ledger
+
+The heading below says more than 0.2.2 does. A damaged line that is still a
+valid record can still change an answer, as its own "What it can't see" says.
+No code changes.
+
 ## 0.2.2 — damage can't change an answer
 
 **Fixed.** Hanish skips a damaged line in `evidence.jsonl`, as it should. But
