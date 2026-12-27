@@ -15,6 +15,9 @@ Hanish writes a prediction down first, watches what happens, and keeps score.
 
 <sub>v0.2.2 · Needs Python 3.11 or newer. Nothing else to install.</sub>
 
+> [!WARNING]
+> **v0.2.2 has known problems.** Use [v0.2.1](https://github.com/JosephOIbrahim/Hanish/releases/tag/v0.2.1) until v0.2.3 is out. [What is wrong](https://github.com/JosephOIbrahim/Hanish/releases/tag/v0.2.2)
+
 <br>
 
 | Go to | When you want to |
